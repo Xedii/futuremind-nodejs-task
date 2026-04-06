@@ -1,0 +1,74 @@
+image: node:22-alpine
+
+stages:
+  - verify
+
+cache:
+  key:
+    files:
+      - package-lock.json
+  paths:
+    - node_modules/
+
+before_script:
+  - npm ci
+
+verify:
+  stage: verify
+  script:
+    - npm run lint
+    - npm run build
+    - npm test -- --runInBand
+    - npm run test:cov -- --runInBand
+
+verify:postgres:
+  stage: verify
+  services:
+    - name: postgres:16-alpine
+      alias: postgres
+  variables:
+    POSTGRES_HOST: postgres
+    POSTGRES_PORT: "5432"
+    POSTGRES_DB: futuremind_images_test
+    POSTGRES_USER: postgres
+    POSTGRES_PASSWORD: postgres
+    NODE_ENV: test
+    PORT: "3000"
+    APP_URL: http://localhost:3000
+    STORAGE_DIR: storage
+    UPLOAD_MAX_FILE_SIZE_BYTES: "10485760"
+  script:
+    - npm run db:wait
+    - npm run test:integration:postgres
+
+verify:docker:
+  stage: verify
+  image: docker:27-cli
+  services:
+    - name: docker:27-dind
+      alias: docker
+  variables:
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+    COMPOSE_PROJECT_NAME: futuremind-smoke
+  before_script: []
+  script:
+    - docker compose -f docker-compose.prod.yml config
+    - docker compose -f docker-compose.prod.yml up -d --build
+    - |
+      attempts=0
+      while [ "$attempts" -lt 30 ]; do
+        api_container="$(docker compose -f docker-compose.prod.yml ps -q api)"
+        if [ -n "$api_container" ]; then
+          status="$(docker inspect --format='{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$api_container")"
+          if [ "$status" = "healthy" ]; then
+            exit 0
+          fi
+        fi
+        attempts=$((attempts + 1))
+        sleep 2
+      done
+      docker compose -f docker-compose.prod.yml logs
+      exit 1
+  after_script:
+    - docker compose -f docker-compose.prod.yml down -v
